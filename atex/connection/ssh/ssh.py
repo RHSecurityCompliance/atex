@@ -58,12 +58,24 @@ def _shell_cmd(command, sudo=None):
         return " ".join(("exec", *quoted_args))
 
 
-def _options_to_cli(options):
+def _resolve_option_layers(*layers, omit=()):
     """
-    Assemble `-o` options for an `ssh(1)` or `sshpass(1)` command line.
+    Resolve option layers from highest to lowest priority. OpenSSH uses
+    the first value it sees for most options, so preserve this order and
+    keep the first value for each case-insensitive name.
+    Return a list of `ssh(1)` compatible -oFoo=bar options.
     """
+    seen = {opt.lower() for opt in omit}
+    resolved = {}
+    for layer in layers:
+        for key, value in layer.items():
+            name = key.lower()
+            if name in seen:
+                continue
+            seen.add(name)
+            resolved[key] = value
     list_opts = []
-    for key, value in options.items():
+    for key, value in resolved.items():
         if isinstance(value, (list, tuple, set)):
             list_opts += (f"-o{key}={v}" for v in value)
         else:
@@ -72,34 +84,33 @@ def _options_to_cli(options):
     return list_opts
 
 
-def _options_to_ssh(options, password=None, extra_cli_flags=()):
+def _options_to_ssh(*options, password=None, extra_cli_flags=()):
     """
     Prefix `sshpass(1)` if password was specified.
     """
-    cli_opts = _options_to_cli(options)
     if password:
+        # force BatchMode=no to make sshpass(1) work
+        cli_opts = _resolve_option_layers({"BatchMode": "no"}, *options)
         return (
-            "sshpass", "-p", password,
-            # force BatchMode=no to make sshpass(1) work
-            "ssh", *extra_cli_flags, "-oBatchMode=no", *cli_opts,
-            "ignored_arg",
+            "sshpass", "-p", password, "ssh", *extra_cli_flags, *cli_opts, "ignored_arg",
         )
     else:
         # let cli_opts override BatchMode if specified
-        return ("ssh", *extra_cli_flags, *cli_opts, "-oBatchMode=yes", "ignored_arg")
+        cli_opts = _resolve_option_layers(*options, {"BatchMode": "yes"})
+        return ("ssh", *extra_cli_flags, *cli_opts, "ignored_arg")
 
 
-def _options_to_rsync_e(options, password=None):
+def _options_to_rsync_e(*options, password=None):
     """
     Return a string usable for the rsync `-e` argument.
     """
-    cli_opts = _options_to_cli(options)
     # no ignored_arg inside rsync -e
     if password:
         # force BatchMode=no to make sshpass(1) work
-        return " ".join(shlex.quote(x) for x in ("ssh", "-oBatchMode=no", *cli_opts))
+        cli_opts = _resolve_option_layers({"BatchMode": "no"}, *options)
     else:
-        return " ".join(shlex.quote(x) for x in ("ssh", *cli_opts, "-oBatchMode=yes"))
+        cli_opts = _resolve_option_layers(*options, {"BatchMode": "yes"})
+    return " ".join(shlex.quote(x) for x in ("ssh", *cli_opts))
 
 
 def _rsync_host_cmd(*args, options, password=None, sudo=None):
@@ -113,7 +124,7 @@ def _rsync_host_cmd(*args, options, password=None, sudo=None):
     return (
         *(("sshpass", "-p", password) if password else ()),
         "rsync",
-        "-e", _options_to_rsync_e(options, password=password),
+        "-e", _options_to_rsync_e(*options, password=password),
         "--rsync-path", _shell_cmd(("rsync",), sudo=sudo),
         *args,
     )
@@ -131,8 +142,7 @@ class StatelessSSHConnection(Connection):
     """
 
     def __init__(self, options, *, password=None, sudo=None):
-        self.options = DEFAULT_OPTIONS.copy()
-        self.options.update(options)
+        self.options = dict(options)
         self.password = password
         self.sudo = sudo
 
@@ -144,22 +154,21 @@ class StatelessSSHConnection(Connection):
 
     # have options as kwarg to be compatible with other functions here
     def cmd(self, command, *, options=None, func=subprocess.run, **func_args):
-        unified_options = self.options | (options or {})
+        option_layers = (options or {}, self.options, DEFAULT_OPTIONS)
         if command:
             # ssh_config RemoteCommand interprets %-tokens (%h, %p, etc.)
             remote_cmd = _shell_cmd(command, sudo=self.sudo)
-            unified_options["RemoteCommand"] = remote_cmd.replace("%", "%%")
+            option_layers = ({"RemoteCommand": remote_cmd.replace("%", "%%")}, *option_layers)
         return func(
-            _options_to_ssh(unified_options, password=self.password),
+            _options_to_ssh(*option_layers, password=self.password),
             **func_args,
         )
 
     def rsync(self, *args, options=None, func=subprocess.run, **func_args):
-        unified_options = self.options | (options or {})
         return func(
             _rsync_host_cmd(
                 *args,
-                options=unified_options,
+                options=(options or {}, self.options, DEFAULT_OPTIONS),
                 password=self.password,
                 sudo=self.sudo,
             ),
@@ -193,19 +202,11 @@ class ManagedSSHConnection(Connection):
     def __init__(self, options, *, password=None, sudo=None):
         self.logger = _get_logger()
 
-        self.options = DEFAULT_OPTIONS.copy()
-        self.options.update(options)
+        self.options = dict(options)
         self.password = password
         self.sudo = sudo
         self._tmpdir = None
         self._master_proc = None
-
-    def _log_unique_options(self):
-        return " ".join(
-            f"{key}={shlex.quote(str(value))}"
-            for key, value in self.options.items()
-            if key not in DEFAULT_OPTIONS or value != DEFAULT_OPTIONS[key]
-        )
 
     def assert_master(self):
         proc = self._master_proc
@@ -226,7 +227,8 @@ class ManagedSSHConnection(Connection):
         proc = self._master_proc
         if not proc:
             return
-        self.logger.info(f"disconnecting: {self._log_unique_options()}")
+        log_opts = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in self.options.items())
+        self.logger.info(f"disconnecting: {log_opts}")
         proc.kill()
         # don't zombie forever, return EPIPE on any attempts to write to us
         proc.stdout.close()
@@ -249,13 +251,14 @@ class ManagedSSHConnection(Connection):
         sock = self._tmpdir / "control.sock"
 
         if not self._master_proc:
-            self.logger.info(f"connecting: {self._log_unique_options()}")
-            options = self.options.copy()
-            options["SessionType"] = "none"
-            options["ControlMaster"] = "yes"
-            options["ControlPath"] = sock
+            log_opts = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in self.options.items())
+            self.logger.info(f"connecting: {log_opts}")
+            option_layers = (
+                {"SessionType": "none", "ControlMaster": "yes", "ControlPath": sock},
+                self.options, DEFAULT_OPTIONS,
+            )
             self._master_proc = subprocess.Popen(
-                _options_to_ssh(options, password=self.password),
+                _options_to_ssh(*option_layers, password=self.password),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -297,6 +300,19 @@ class ManagedSSHConnection(Connection):
             elif not sock.exists():
                 raise BlockingIOError("SSH ControlMaster not yet ready")
 
+    def _extra_client_opts(self):
+        """
+        ssh(1) client has a nasty habit of ignoring ControlPath when the
+        socket cannot be reached, trying to connect directly - workaround this
+        by setting ProxyCommand to always-failing cmd; if ControlPath works,
+        it gets ignored, if it doesn't, client fails
+        """
+        return {
+            "ControlPath": self._tmpdir / "control.sock",
+            "ControlMaster": "no",
+            "ProxyCommand": "false",
+        }
+
     def forward(self, forward_type, *spec, cancel=False):
         """
         Add (one or more) ssh forwarding specifications as `spec` to an
@@ -310,36 +326,35 @@ class ManagedSSHConnection(Connection):
         """
         assert forward_type in ("LocalForward", "RemoteForward")
         self.assert_master()
-        options = self.options.copy()
-        options[forward_type] = spec
-        options["ControlPath"] = self._tmpdir / "control.sock"
+        option_layers = (
+            self._extra_client_opts(), {forward_type: spec}, self.options, DEFAULT_OPTIONS,
+        )
         action = "forward" if not cancel else "cancel"
         subprocess.run(
-            _options_to_ssh(options, extra_cli_flags=("-O", action)),
+            _options_to_ssh(*option_layers, extra_cli_flags=("-O", action)),
             check=True,
         )
 
     def cmd(self, command, *, options=None, func=subprocess.run, **func_args):
         self.assert_master()
-        unified_options = self.options | (options or {})
+        option_layers = (
+            self._extra_client_opts(), options or {}, self.options, DEFAULT_OPTIONS,
+        )
         if command:
             # ssh_config RemoteCommand interprets %-tokens (%h, %p, etc.)
             remote_cmd = _shell_cmd(command, sudo=self.sudo)
-            unified_options["RemoteCommand"] = remote_cmd.replace("%", "%%")
-        unified_options["ControlPath"] = self._tmpdir / "control.sock"
+            option_layers = ({"RemoteCommand": remote_cmd.replace("%", "%%")}, *option_layers)
         return func(
-            _options_to_ssh(unified_options),
+            _options_to_ssh(*option_layers),
             **func_args,
         )
 
     def rsync(self, *args, options=None, func=subprocess.run, **func_args):
         self.assert_master()
-        unified_options = self.options | (options or {})
-        unified_options["ControlPath"] = self._tmpdir / "control.sock"
         return func(
             _rsync_host_cmd(
                 *args,
-                options=unified_options,
+                options=(self._extra_client_opts(), options or {}, self.options, DEFAULT_OPTIONS),
                 sudo=self.sudo,
             ),
             **{"check": True, "stdin": subprocess.DEVNULL} | func_args,
